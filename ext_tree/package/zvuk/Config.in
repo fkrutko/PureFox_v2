@@ -1,0 +1,19 @@
+config BR2_PACKAGE_ZVUK
+	bool "zvuk"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_CA_CERTIFICATES
+	select BR2_PACKAGE_ALSA_LIB
+	select BR2_PACKAGE_FLAC
+	select BR2_PACKAGE_LIBMAD
+	select BR2_PACKAGE_LIBSOXR
+	help
+	  Zvuk (zvuk.com). zvukd is a player of its own, started by
+	  /etc/rc.pure/S95zvuk only while Zvuk is the selected player. It
+	  serves the same JSON API as ymusicd on port 6602 for the desktop
+	  app (login with the X-Auth-Token, browse, search, queue, playback
+	  control) and plays the queue with the player shared with ymusicd
+	  (package/stream-core/player.c): FLAC in MP4 (libFLAC) and MP3
+	  (libmad) to ALSA unchanged, 48 kHz family through libsoxr with
+	  RESAMPLE_48=1.

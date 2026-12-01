@@ -38,6 +38,7 @@
         </button>
         <button class="btn-custom primary" data-service="mpd" data-process="mpd">MPD (UPnP)</button>
         <button class="btn-custom primary" data-service="ymusic" data-process="ymusicd">Яндекс Музыка</button>
+        <button class="btn-custom primary" data-service="zvuk" data-process="zvukd">Звук</button>
 	<button class="btn-custom usb2i2s<?php echo file_exists('/etc/usb_to_i2s.state') ? ' active' : ''; ?>" id="usbto-i2s-btn">USB to I2S</button>
 <!--	<button class="btn-custom usb2i2s" id="dlna-bridge-btn">
 	    DLNA Bridge

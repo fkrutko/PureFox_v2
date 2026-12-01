@@ -203,6 +203,7 @@ void get_active_service(char* service, pid_t *pid) {
         {"ap2renderer", "aprenderer"},
         {"mpd", "mpd"},
         {"ymusicd", "ymusic"},   /* runs all the time: a player only with YMUSIC_ACTIVE */
+        {"zvukd", "zvuk"},
         {NULL, NULL}
     };
     

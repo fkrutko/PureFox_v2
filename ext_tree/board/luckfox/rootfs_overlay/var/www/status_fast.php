@@ -46,6 +46,7 @@ $services = [
     'aprenderer'  => 'ap2renderer',
     'mpd'         => 'mpd',
     'ymusic'      => 'ymusicd',
+    'zvuk'        => 'zvukd',
 ];
 
 $status = [

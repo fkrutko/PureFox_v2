@@ -50,6 +50,7 @@ $players = [
     'mpd'        => ['process' => 'mpd',             'script' => 'S95mpd'],
     // ymusicd runs all the time; it is the player while the flag file exists
     'ymusic'     => ['process' => 'ymusicd',         'script' => 'S95ymusic', 'flag' => '/tmp/ymusic/active'],
+    'zvuk'       => ['process' => 'zvukd',           'script' => 'S95zvuk'],
 ];
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -85,7 +86,7 @@ try {
     executeCommand('/etc/rc.pure/S95ymusic stop');
 
     // Hard-stop all known player processes (fallback)
-    stopProcessGroup(['networkaudiod', 'scream', 'apscream', 'ap2renderer', 'mpd', 'upmpdcli']);
+    stopProcessGroup(['networkaudiod', 'scream', 'apscream', 'ap2renderer', 'mpd', 'upmpdcli', 'zvukd']);
 
     // Create one stable managed symlink. Older firmware left player links
     // under other names (S95naa): drop every link to a player script so only

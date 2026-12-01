@@ -2,7 +2,7 @@
 
 **Network audio endpoint on Luckfox Pico Max / Ultra with external clock support**
 
-> This is a fork of [ppy2/PureFox_v2](https://github.com/ppy2/PureFox_v2) (`MAX_6.X` branch). It keeps only the NAA, Scream, APScream, APrender (UPnP), [MPD (UPnP)](#mpd-upnp) and [Yandex Music](#yandex-music) players, makes the output bit-perfect and lets you choose the Linux kernel: 6.1 or 5.10. A [Tweaks](#tweaks-tab) tab of the web page sets the CPU frequency, I2S pin drive and DMA periods. See [Changes in this fork](#changes-in-this-fork).
+> This is a fork of [ppy2/PureFox_v2](https://github.com/ppy2/PureFox_v2) (`MAX_6.X` branch). It keeps only the NAA, Scream, APScream, APrender (UPnP), [MPD (UPnP)](#mpd-upnp), [Yandex Music](#yandex-music) and [Zvuk](#zvuk) players, makes the output bit-perfect and lets you choose the Linux kernel: 6.1 or 5.10. A [Tweaks](#tweaks-tab) tab of the web page sets the CPU frequency, I2S pin drive and DMA periods. See [Changes in this fork](#changes-in-this-fork).
 
 
 ## About
@@ -72,6 +72,7 @@ From the shell: `/opt/lownoise.sh set KEY VALUE`, see the script for the keys.
 - **NAA**: newer `networkaudiod`; the name shown in HQPlayer is unique per board (hostname plus the last six hex digits of the MAC address).
 - **MPD (UPnP)** is back as in upstream, MPD with the upmpdcli renderer, with bit-perfect output, see [below](#mpd-upnp).
 - **Yandex Music** (ported from [DigiFox](https://github.com/DrModd/DigiFox)) has its own player, without MPD, see [below](#yandex-music).
+- **Zvuk** (zvuk.com): a separate player with the same player code inside as Yandex Music and the same desktop app, see [below](#zvuk).
 - **The selected player survives a power cut**: the choice is written to flash as soon as it is made.
 
 ### Firmware and updates
@@ -161,7 +162,7 @@ The I2S menu settings are configured in the web interface (the "I2S Settings" pa
 - **DSD Swap** — `OFF` / `ON` — invert physical channels for DSD.
 - **44/48 Swap** — `OFF` / `ON` — reverse frequency domain order (44.1 / 48 kHz).
 - **Clocks in pause** — `OFF` / `ON` (default `OFF`) — with `ON`, BCLK/LRCK keep running with silence when PCM playback pauses or stops and between tracks, so the DAC stays locked and the start of the next track is not lost while it locks again. A change of rate or sample width still reprograms the bus briefly; DSD always stops it. Turn it off if the DAC behaves worse with it (for example does not go to standby). Applies at once, without a reboot, on all kernels (6.1, 5.10 and 1.6). Yandex Music does not stop the stream when the sample width changes: 16 and 24 bit go in one 32-bit stream.
-- **48k → 44.1k** — `OFF` / `ON` (default `OFF`) — for boards with only the 44.1 kHz oscillator, where a 48 kHz track plays 8 % slow and flat. With `ON`, tracks of the 48 kHz family (48, 96, 192 kHz) go through the soxr resampler (very high, linear phase) to the same multiple of 44.1 kHz: 48 → 44.1, 96 → 88.2, 192 → 176.4 kHz. 44.1 kHz tracks and DSD stay bit-perfect. Applies to Yandex Music (from the next track) and MPD (UPnP, restarted automatically); other inputs (USB, AirPlay, NAA, Scream) are unchanged.
+- **48k → 44.1k** — `OFF` / `ON` (default `OFF`) — for boards with only the 44.1 kHz oscillator, where a 48 kHz track plays 8 % slow and flat. With `ON`, tracks of the 48 kHz family (48, 96, 192 kHz) go through the soxr resampler (very high, linear phase) to the same multiple of 44.1 kHz: 48 → 44.1, 96 → 88.2, 192 → 176.4 kHz. 44.1 kHz tracks and DSD stay bit-perfect. Applies to Yandex Music and Zvuk (from the next track) and MPD (UPnP, restarted automatically); other inputs (USB, AirPlay, NAA, Scream) are unchanged.
 
 > **Warning:** the MCLK output has different settings in PLL and EXT modes (OUTPUT/INPUT), and any change to the I2S settings takes effect only after a **device reboot**.
 
@@ -186,6 +187,7 @@ Via web interface: **I2S ↔ USB** toggle
 - APrender (Album Player UPnP renderer, settings on port 7779)
 - MPD (UPnP): MPD with the upmpdcli renderer (UPnP AV and OpenHome)
 - Yandex Music
+- Zvuk
 
 ### MPD (UPnP)
 
@@ -242,6 +244,34 @@ curl http://192.168.1.43:6601/now
 curl -d seed=user:onyourwave http://192.168.1.43:6601/wave
 curl http://192.168.1.43:6601/next
 ```
+
+### Zvuk
+
+[Zvuk](https://zvuk.com) (formerly SberZvuk) is a separate player, like NAA or APScream: its service runs only while Zvuk is selected on the main page, and the same desktop app as for Yandex Music controls it.
+
+- **The Zvuk button** in the player list starts `zvukd` (`/etc/rc.pure/S95zvuk`, restarted 2 s after a crash); choosing another player stops it.
+- **`zvukd`** (C, `ext_tree/package/zvuk`) listens on port 6602 and plays the queue with the same player as `ymusicd` (shared code: `ext_tree/package/stream-core/player.c`): the same unchanged output to ALSA, no gaps in the I2S stream, prefetch of the neighbouring tracks and soxr 48 → 44.1 kHz with `RESAMPLE_48=1`.
+- It talks to Zvuk through the GraphQL `zvuk.com/api/v1/graphql` and `zvuk.com/api/tiny` APIs (as the [zvuk-music](https://github.com/trudenboy/zvuk-music) library and the [Music Assistant provider](https://github.com/trudenboy/ma-provider-zvuk-music) do), with browser headers: otherwise the bot protection answers HTTP 418.
+- **Login:** log in at [zvuk.com](https://zvuk.com) in a browser, open [zvuk.com/api/tiny/profile](https://zvuk.com/api/tiny/profile) (the `oauth` link from `/status`) and send the `token` value or the whole page to `POST /login`. Without a login that page holds an anonymous token, which the service refuses. The token is kept in `/var/lib/zvuk/token` and survives the online update.
+- **Quality:** `lossless` — FLAC (in an MP4 container, no DRM; MP3 320 when the track has none), `hq` — MP3 320, `nq` — MP3 128 (`/var/lib/zvuk/quality`). FLAC and MP3 320 need a subscription.
+- **Wave:** `POST /wave` without `seed` plays Zvuk's personal wave (`personalWaveContent`); `seed=album:<id>` / `artist:<id>` / `track:<id>` / `playlist:<id>` plays Zvuk's radio for it (`recommenderRadio`; queries as in [zvuk-swift](https://github.com/korenskoy/zvuk-swift)). Zvuk takes no track feedback: when fewer than 3 wave tracks are left after the current one, the service appends a new batch without repeats. This API has no play history. The personal playlists are `personal` in `/home`.
+- Error log: `/tmp/zvukd.log`. Verbose log: `/etc/rc.pure/S95zvuk stop; zvukd -v`.
+
+#### Zvuk API
+
+`http://<board>:6602/…` — the same endpoints and replies as the [Yandex Music API](#yandex-music-api), except:
+
+| Request | Difference |
+|---|---|
+| `GET /status` | `service: "zvuk"`; no `plus`; `oauth` is the page with the token |
+| `POST /login` `token=` | the token or the whole `zvuk.com/api/tiny/profile` page |
+| `GET /home` | `stations` is empty |
+| `GET /album?id=` · `/artist?id=` | `seed` is Zvuk's radio for the album / artist |
+| `GET /playlist?kind=` | `kind` is the playlist id (`uid` is not needed) |
+| `POST /queue` `ids=id,…` | track ids; an `:album` suffix is accepted and ignored |
+| `POST /wave` `seed=` | `user:onyourwave` (default) — personal wave; `album:`, `artist:`, `track:`, `playlist:<id>` — radio; no stations |
+| `POST /like` · `/dislike` `id=` | like adds to the collection; dislike hides the track and skips it |
+| `POST /output` | none: the process is simply stopped |
 
 ## Repository Branches
 
