@@ -20,14 +20,15 @@
  * Ссылки на файл — getStream: mid (MP3 128), high (MP3 320), flac (FLAC в MP4, без DRM); файлы
  * не шифрованы. Плеер, декодеры и вывод в ALSA — общие с ymusicd: ../stream-core/player.c.
  * Волна: личная — personalWaveContent, радио по альбому/исполнителю/треку/плейлисту —
- * recommenderRadio (запросы — как в github.com/korenskoy/zvuk-swift); отзывов и сессии нет,
- * партии дописываются в конец очереди. Истории прослушиваний в этом API нет.
+ * recommenderRadio (запросы — как в github.com/korenskoy/zvuk-swift); сессии нет, партии
+ * дописываются в конец очереди. Личной волне — отзыв о каждом треке, как сайт (contentInput).
+ * Истории прослушиваний в этом API нет.
  *
  * Сборка:  cc -O2 -I../stream-core -o zvukd zvukd.c ../stream-core/cJSON.c
  *              -lcurl -lcrypto -lasound -lFLAC -lmad -lsoxr -lm -lpthread
  * GPL-2.0+
  */
-#define ZV_VERSION      "1.0"
+#define ZV_VERSION      "1.1"
 #define BROWSER_UA      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
                         "Chrome/131.0.0.0 Safari/537.36"
 #define USER_AGENT      BROWSER_UA
@@ -704,8 +705,8 @@ static void h_queue_post(req_t *r)
 
 /* ---------- волна ---------- */
 /* Личная волна — personalWaveContent (как в zvuk-swift: waveSrc AMAZME, настроение по середине);
- * радио по альбому, исполнителю, треку, плейлисту — recommenderRadio с курсором. Сессии и
- * отзывов нет: когда треков волны после текущего меньше WAVE_LOW, сторож дописывает партию в
+ * радио по альбому, исполнителю, треку, плейлисту — recommenderRadio с курсором. Сессии нет,
+ * отзывы — только личной волне (ниже): когда треков волны после текущего меньше WAVE_LOW, сторож дописывает партию в
  * конец очереди. Треки волны в очереди: sid "zvuk", seed — откуда она, batch — курсор радио */
 #define WAVE_PERSONAL   "user:onyourwave"
 #define WAVE_BATCH      10
@@ -726,8 +727,109 @@ static const char *radio_type(const char *seed, const char **id)
     return NULL;
 }
 
-/* партия волны seed — в ql; cursor — курсор радио (берётся и обновляется) */
-static int wave_batch(const char *seed, long *cursor, qlist_t *ql, char *err, size_t esz)
+/* Отзыв личной волне — как сайт (playerWidget, _sendTrackFeedback): после каждого трека волны
+ * personalWaveContent с contentInput { trackId, trackDuration, playDuration, isSkipped,
+ * userReaction LIKED — трек в коллекции | DISLIKED — в скрытые }. Когда нужна партия, отзыв
+ * едет в её запросе, иначе отдельно с first 0 (треков не присылают) */
+typedef struct { char tid[32]; int dur, played, skipped; } fb_t;
+
+#define LIKED_TTL       600                  /* с: коллекцию перечитать не чаще */
+static struct { char (*id)[32]; int n; double t; char dis[32]; } g_lk;
+static pthread_mutex_t g_lk_mx = PTHREAD_MUTEX_INITIALIZER;
+
+/* id треков коллекции — заново; при ошибке остаются старые, следующая попытка через LIKED_TTL */
+static void liked_load(void)
+{
+    char err[300];
+    cJSON *it, *root, *data = gql("userTracks", "query userTracks { collection { tracks { id } } }",
+                                  cJSON_CreateObject(), &root, err, sizeof err);
+    cJSON *lt = cJSON_GetObjectItem(cJSON_GetObjectItem(data, "collection"), "tracks");
+    int n = cJSON_GetArraySize(lt), k = 0;
+    char (*ids)[32] = data ? calloc((size_t)n + 1, sizeof *ids) : NULL;
+    if (ids) cJSON_ArrayForEach(it, lt) {
+        if (k >= n) break;
+        jtxt(cJSON_GetObjectItem(it, "id"), ids[k], sizeof ids[0]);
+        if (ids[k][0]) k++;
+    }
+    cJSON_Delete(root);
+    pthread_mutex_lock(&g_lk_mx);
+    if (ids) { free(g_lk.id); g_lk.id = ids; g_lk.n = k; }
+    g_lk.t = mono_now();
+    pthread_mutex_unlock(&g_lk_mx);
+    if (ids) logm(1, "коллекция: %d треков", k);
+    else logm(0, "коллекция: %s", err);
+}
+
+static int liked_has(const char *tid)
+{
+    pthread_mutex_lock(&g_lk_mx);
+    int stale = !g_lk.t || mono_now() - g_lk.t > LIKED_TTL, r = 0;
+    pthread_mutex_unlock(&g_lk_mx);
+    if (stale) liked_load();
+    pthread_mutex_lock(&g_lk_mx);
+    for (int i = 0; i < g_lk.n && !r; i++) r = !strcmp(g_lk.id[i], tid);
+    pthread_mutex_unlock(&g_lk_mx);
+    return r;
+}
+
+/* /like — сразу в кэш коллекции; /dislike — запомнить для отзыва */
+static void react_set(const char *tid, int like)
+{
+    pthread_mutex_lock(&g_lk_mx);
+    if (!like) snprintf(g_lk.dis, sizeof g_lk.dis, "%s", tid);
+    else if (g_lk.t) {
+        char (*nv)[32] = realloc(g_lk.id, ((size_t)g_lk.n + 1) * sizeof *nv);
+        if (nv) { g_lk.id = nv; snprintf(g_lk.id[g_lk.n++], sizeof nv[0], "%s", tid); }
+    }
+    pthread_mutex_unlock(&g_lk_mx);
+}
+
+static cJSON *fb_json(const fb_t *f)
+{
+    cJSON *o = cJSON_CreateObject();
+    pthread_mutex_lock(&g_lk_mx);
+    int dis = !strcmp(g_lk.dis, f->tid);
+    pthread_mutex_unlock(&g_lk_mx);
+    int liked = !dis && liked_has(f->tid);
+    cJSON_AddStringToObject(o, "trackId", f->tid);
+    cJSON_AddNumberToObject(o, "trackDuration", f->dur);
+    cJSON_AddNumberToObject(o, "playDuration", f->played);
+    cJSON_AddBoolToObject(o, "isSkipped", f->skipped);
+    if (dis || liked) cJSON_AddStringToObject(o, "userReaction", dis ? "DISLIKED" : "LIKED");
+    logm(1, "волна: отзыв %s %d/%d с%s%s", f->tid, f->played, f->dur, f->skipped ? ", пропущен" : "",
+         dis ? ", DISLIKED" : liked ? ", LIKED" : "");
+    return o;
+}
+
+#define PW_QUERY "query getPersonalWave($contentInput: PersonalWaveContentInput, $first: PositiveInt!, " \
+                 "$options: PersonalWaveOptions, $waveSrc: MagicSource) { personalWaveContent(contentInput: " \
+                 "$contentInput, first: $first, options: $options, waveSrc: $waveSrc) { " TRACK_F " } }"
+
+/* переменные личной волны — как у сайта (сохранённые настройки по умолчанию: настроение по середине) */
+static cJSON *pw_vars(int first, const fb_t *fb)
+{
+    cJSON *v = cJSON_CreateObject();
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(v, "options"), "mood", "energy:0.5,fun:0.5");
+    cJSON_AddNumberToObject(v, "first", first);
+    cJSON_AddStringToObject(v, "waveSrc", "AMAZME");
+    if (fb) cJSON_AddItemToObject(v, "contentInput", fb_json(fb));
+    return v;
+}
+
+/* отзыв без партии */
+static void *wave_fb_thread(void *arg)
+{
+    fb_t *f = arg;
+    char err[300];
+    cJSON *root;
+    if (!gql("getPersonalWave", PW_QUERY, pw_vars(0, f), &root, err, sizeof err)) logm(0, "волна: отзыв: %s", err);
+    cJSON_Delete(root);
+    free(f);
+    return NULL;
+}
+
+/* партия волны seed — в ql; cursor — курсор радио (берётся и обновляется); fb — отзыв личной волне */
+static int wave_batch(const char *seed, long *cursor, const fb_t *fb, qlist_t *ql, char *err, size_t esz)
 {
     const char *id = NULL, *type = radio_type(seed, &id);
     cJSON *root, *data, *v = cJSON_CreateObject();
@@ -746,13 +848,8 @@ static int wave_batch(const char *seed, long *cursor, qlist_t *ql, char *err, si
         ql_arr(ql, tr);
         *cursor = cJSON_IsNumber(c) ? (long)c->valuedouble : *cursor + cJSON_GetArraySize(tr);
     } else {
-        cJSON_AddStringToObject(cJSON_AddObjectToObject(v, "options"), "mood", "energy:0.5,fun:0.5");
-        cJSON_AddNumberToObject(v, "first", WAVE_BATCH);
-        cJSON_AddStringToObject(v, "waveSrc", "AMAZME");
-        data = gql("getPersonalWave",
-                   "query getPersonalWave($first: PositiveInt!, $options: PersonalWaveOptions, $waveSrc: MagicSource) "
-                   "{ personalWaveContent(first: $first, options: $options, waveSrc: $waveSrc) { " TRACK_F " } }",
-                   v, &root, err, esz);
+        cJSON_Delete(v);
+        data = gql("getPersonalWave", PW_QUERY, pw_vars(WAVE_BATCH, fb), &root, err, esz);
         ql_arr(ql, cJSON_GetObjectItem(data, "personalWaveContent"));
     }
     cJSON_Delete(root);
@@ -774,7 +871,7 @@ static void h_wave(req_t *r)
     if (need_token(r)) return;
     long cursor = 0;
     qlist_t ql = {0};
-    if (wave_batch(seed, &cursor, &ql, err, sizeof err)) { free(ql.v); send_fail(r->fd, 502, err); return; }
+    if (wave_batch(seed, &cursor, NULL, &ql, err, sizeof err)) { free(ql.v); send_fail(r->fd, 502, err); return; }
     snprintf(cur, sizeof cur, "%ld", cursor);
     int k = queue_play(ql.v, ql.n, 0, 0, "zvuk", cur, seed, err, sizeof err);
     free(ql.v);
@@ -784,7 +881,7 @@ static void h_wave(req_t *r)
     send_obj(r, o);
 }
 
-typedef struct { char seed[160]; long cursor; } refill_t;
+typedef struct { char seed[160]; long cursor; fb_t fb; int has_fb; } refill_t;
 static volatile int g_refill;                        /* дописывание идёт — под g_pl_mx */
 
 /* партия волны — в конец очереди, без повторов из недавнего */
@@ -795,7 +892,9 @@ static void *wave_refill(void *arg)
     int added = 0;
     for (int tries = 0; tries < 3 && !added; tries++) {   /* личная волна может прислать одни повторы */
         qlist_t ql = {0};
-        if (wave_batch(w->seed, &w->cursor, &ql, err, sizeof err)) {
+        int bad = wave_batch(w->seed, &w->cursor, w->has_fb ? &w->fb : NULL, &ql, err, sizeof err);
+        w->has_fb = 0;                               /* отзыв — один раз, с первой попыткой */
+        if (bad) {
             logm(0, "волна: %s", err);
             free(ql.v);
             break;
@@ -832,44 +931,78 @@ static void *wave_refill(void *arg)
     return NULL;
 }
 
-/* Сторож: зазвучала другая песня — соседи в память; трек волны и после него в очереди меньше
- * WAVE_LOW треков волны — дописать партию */
+/* поток без ожидания; 0 — запущен */
+static int zv_spawn(void *(*fn)(void *), void *arg)
+{
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    int r = pthread_create(&th, &at, fn, arg);
+    pthread_attr_destroy(&at);
+    return r;
+}
+
+/* Сторож: зазвучала другая песня — соседи в память; ушли с трека личной волны — отзыв о нём;
+ * трек волны и после него в очереди меньше WAVE_LOW треков волны — дописать партию (с отзывом) */
 static void *zv_watch(void *arg)
 {
     (void)arg;
     long seen = -2;
+    struct { char tid[32]; double dur, pos, pos_t; int playing; } cur = { "" };   /* трек личной волны */
     pthread_mutex_lock(&g_pl_mx);
     for (;;) {
         long id = g_pl.aud;
-        if (id == seen) { cond_wait_ms(&g_ev_cv, &g_pl_mx, 5000); continue; }
+        double now = mono_now();
+        if (id == seen) {
+            if (cur.tid[0]) { cur.pos = pl_el(); cur.pos_t = now; cur.playing = g_pl.state == PS_PLAY; }
+            cond_wait_ms(&g_ev_cv, &g_pl_mx, 5000);
+            continue;
+        }
         seen = id;
+        fb_t *fb = NULL;
+        if (cur.tid[0] && (fb = calloc(1, sizeof *fb))) {
+            /* место при смене: последнее известное плюс время игры с тех пор (паузы — мимо) */
+            double pos = cur.pos + (cur.playing ? now - cur.pos_t : 0);
+            if (cur.dur > 0 && pos > cur.dur) pos = cur.dur;
+            int fin = cur.dur <= 0 || pos >= cur.dur - 5;
+            snprintf(fb->tid, sizeof fb->tid, "%s", cur.tid);
+            fb->dur = (int)(cur.dur + 0.5);
+            fb->played = fin ? fb->dur : (int)(pos + 0.5);
+            fb->skipped = !fin;
+        }
+        cur.tid[0] = 0;
         int i = q_idx(id);
-        if (i < 0) continue;
         refill_t *w = NULL;
-        int left = 0;
-        for (int j = i + 1; j < g_pl.n; j++) left += g_pl.q[j].sid[0] != 0;
-        if (g_pl.q[i].sid[0] && left < WAVE_LOW && !g_refill && (w = calloc(1, sizeof *w))) {
-            const qent_t *last = &g_pl.q[i];
-            for (int j = i + 1; j < g_pl.n; j++) if (!strcmp(g_pl.q[j].seed, last->seed)) last = &g_pl.q[j];
-            snprintf(w->seed, sizeof w->seed, "%s", last->seed);
-            w->cursor = atol(last->batch);
-            g_refill = 1;
+        if (i >= 0) {
+            const qent_t *e = &g_pl.q[i];
+            if (e->sid[0] && !strcmp(e->seed, WAVE_PERSONAL)) {
+                snprintf(cur.tid, sizeof cur.tid, "%s", e->t.tid);
+                cur.dur = g_pl.dur > 0 ? g_pl.dur : e->t.dur;
+                cur.pos = pl_el();
+                cur.pos_t = now;
+                cur.playing = g_pl.state == PS_PLAY;
+            }
+            int left = 0;
+            for (int j = i + 1; j < g_pl.n; j++) left += g_pl.q[j].sid[0] != 0;
+            if (e->sid[0] && left < WAVE_LOW && !g_refill && (w = calloc(1, sizeof *w))) {
+                const qent_t *last = e;
+                for (int j = i + 1; j < g_pl.n; j++) if (!strcmp(g_pl.q[j].seed, last->seed)) last = &g_pl.q[j];
+                snprintf(w->seed, sizeof w->seed, "%s", last->seed);
+                w->cursor = atol(last->batch);
+                if (fb && !strcmp(w->seed, WAVE_PERSONAL)) { w->fb = *fb; w->has_fb = 1; free(fb); fb = NULL; }
+                g_refill = 1;
+            }
         }
         pthread_mutex_unlock(&g_pl_mx);
-        prefetch_around(id);
-        if (w) {
-            pthread_t th;
-            pthread_attr_t at;
-            pthread_attr_init(&at);
-            pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-            pthread_attr_setstacksize(&at, 256 * 1024);
-            if (pthread_create(&th, &at, wave_refill, w)) {
-                free(w);
-                pthread_mutex_lock(&g_pl_mx);
-                g_refill = 0;
-                pthread_mutex_unlock(&g_pl_mx);
-            }
-            pthread_attr_destroy(&at);
+        if (i >= 0) prefetch_around(id);
+        if (fb && zv_spawn(wave_fb_thread, fb)) free(fb);
+        if (w && zv_spawn(wave_refill, w)) {
+            free(w);
+            pthread_mutex_lock(&g_pl_mx);
+            g_refill = 0;
+            pthread_mutex_unlock(&g_pl_mx);
         }
         pthread_mutex_lock(&g_pl_mx);
     }
@@ -893,6 +1026,7 @@ static void h_like(req_t *r)
               "{ hidden_collection { addItem(id: $id, type: $type) } }", v, &root, err, sizeof err);
     cJSON_Delete(root);
     if (!data) { send_fail(r->fd, 502, err); return; }
+    react_set(id, like);                             /* отзыв волне при уходе с трека */
     if (!like) {
         pthread_mutex_lock(&g_pl_mx);
         int i = q_idx(g_pl.aud);

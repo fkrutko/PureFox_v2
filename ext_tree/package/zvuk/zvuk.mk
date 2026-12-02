@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-ZVUK_VERSION = 1.0
+ZVUK_VERSION = 1.1
 ZVUK_SITE_METHOD = local
 ZVUK_SITE = $(BR2_EXTERNAL_ext_tree_PATH)/package/zvuk
 ZVUK_LICENSE = GPL-2.0+, MIT (cJSON)
