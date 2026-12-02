@@ -8,6 +8,7 @@
  * службы). Ответы — JSON с "ok": true|false (при false — "msg" и код 4xx/5xx).
  *
  *   Вход:     GET /status · POST /login token= · POST /logout · POST /quality q=lossless|hq|nq
+ *             POST /popular v=low|mid|high
  *   Музыка:   GET /home · /likes · /search?q= · /album?id= · /artist?id= · /playlist?kind=
  *   Очередь:  POST /queue ids=id,...&start=N[&append=1] · POST /wave seed= · GET /queue?before=5&after=10 · GET /now
  *   Пульт:    /next /prev /toggle /play[?pos=N] /pause /stop /seek?t=|d= · POST /like /dislike id=
@@ -28,7 +29,7 @@
  *              -lcurl -lcrypto -lasound -lFLAC -lmad -lsoxr -lm -lpthread
  * GPL-2.0+
  */
-#define ZV_VERSION      "1.1"
+#define ZV_VERSION      "1.2"
 #define BROWSER_UA      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " \
                         "Chrome/131.0.0.0 Safari/537.36"
 #define USER_AGENT      BROWSER_UA
@@ -58,6 +59,18 @@ static const char *get_quality(char *buf, size_t sz)
 {
     read_small_file(g_qual_f, buf, sz);
     if (strcmp(buf, "hq") && strcmp(buf, "nq")) strcpy(buf, "lossless");
+    return buf;
+}
+
+/* «Популярность» личной волны, как ползунок сайта «Настроить поток»: low | mid | high.
+ * Сайт хранит её только у себя (localStorage) и шлёт в каждом personalWaveContent:
+ * options.popular = 0 (low, редкое) | null (mid, по умолчанию) | 1 (high, популярное) */
+static const char *g_pop_f = CORE_DIR "/popular";
+
+static const char *get_popular(char *buf, size_t sz)
+{
+    read_small_file(g_pop_f, buf, sz);
+    if (strcmp(buf, "low") && strcmp(buf, "high")) strcpy(buf, "mid");
     return buf;
 }
 
@@ -393,13 +406,14 @@ static int tracks_by_ids(char (*ids)[64], int n, qlist_t *l, char *err, size_t e
 /* ---------- API для клиентов ---------- */
 static void h_status(req_t *r)
 {
-    char tok[512], qb[16], err[300], nm[256];
+    char tok[512], qb[16], pb[16], err[300], nm[256];
     get_token(tok, sizeof tok);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "service", "zvuk");
     cJSON_AddStringToObject(o, "version", ZV_VERSION);
     cJSON_AddBoolToObject(o, "token", tok[0] != 0);
     cJSON_AddStringToObject(o, "quality", get_quality(qb, sizeof qb));
+    cJSON_AddStringToObject(o, "popular", get_popular(pb, sizeof pb));
     cJSON_AddStringToObject(o, "oauth", TOKEN_URL);
     if (tok[0]) {
         int w = zv_whoami(nm, sizeof nm, err, sizeof err);
@@ -464,6 +478,24 @@ static void h_quality(req_t *r)
     snprintf(dir, sizeof dir, "%s", g_qual_f);
     if ((p = strrchr(dir, '/'))) { *p = 0; mkdir(dir, 0755); }
     FILE *f = fopen(g_qual_f, "w");
+    if (!f) { send_fail(r->fd, 500, "не удалось сохранить"); return; }
+    fprintf(f, "%s\n", v);
+    fclose(f);
+    send_ok(r->fd, NULL);
+}
+
+/* POST v=low|mid|high — со следующей партии личной волны */
+static void h_popular(req_t *r)
+{
+    char v[16];
+    if (!prm(r, "v", v, sizeof v) || (strcmp(v, "low") && strcmp(v, "mid") && strcmp(v, "high"))) {
+        send_fail(r->fd, 400, "v: low | mid | high");
+        return;
+    }
+    char dir[512], *p;
+    snprintf(dir, sizeof dir, "%s", g_pop_f);
+    if ((p = strrchr(dir, '/'))) { *p = 0; mkdir(dir, 0755); }
+    FILE *f = fopen(g_pop_f, "w");
     if (!f) { send_fail(r->fd, 500, "не удалось сохранить"); return; }
     fprintf(f, "%s\n", v);
     fclose(f);
@@ -805,11 +837,15 @@ static cJSON *fb_json(const fb_t *f)
                  "$options: PersonalWaveOptions, $waveSrc: MagicSource) { personalWaveContent(contentInput: " \
                  "$contentInput, first: $first, options: $options, waveSrc: $waveSrc) { " TRACK_F " } }"
 
-/* переменные личной волны — как у сайта (сохранённые настройки по умолчанию: настроение по середине) */
+/* переменные личной волны — как у сайта: настроение по середине, популярность — /popular */
 static cJSON *pw_vars(int first, const fb_t *fb)
 {
-    cJSON *v = cJSON_CreateObject();
-    cJSON_AddStringToObject(cJSON_AddObjectToObject(v, "options"), "mood", "energy:0.5,fun:0.5");
+    char pb[16];
+    cJSON *v = cJSON_CreateObject(), *op = cJSON_AddObjectToObject(v, "options");
+    get_popular(pb, sizeof pb);
+    if (!strcmp(pb, "mid")) cJSON_AddNullToObject(op, "popular");
+    else cJSON_AddNumberToObject(op, "popular", !strcmp(pb, "high"));
+    cJSON_AddStringToObject(op, "mood", "energy:0.5,fun:0.5");
     cJSON_AddNumberToObject(v, "first", first);
     cJSON_AddStringToObject(v, "waveSrc", "AMAZME");
     if (fb) cJSON_AddItemToObject(v, "contentInput", fb_json(fb));
@@ -1051,6 +1087,7 @@ static const route_t g_routes[] = {
     { "/login",    h_login,    "POST token=<токен или страница zvuk.com/api/tiny/profile целиком>" },
     { "/logout",   h_logout,   "POST: удалить токен" },
     { "/quality",  h_quality,  "POST q=lossless|hq|nq (FLAC | MP3 320 | MP3 128)" },
+    { "/popular",  h_popular,  "POST v=low|mid|high — популярность личной волны (редкое | как есть | популярное)" },
     { "/home",     h_home,     "плейлисты, «Плейлисты для вас»" },
     { "/likes",    h_likes,    "«Мне нравится»" },
     { "/search",   h_search,   "?q=" },
