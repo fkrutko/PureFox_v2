@@ -14,12 +14,16 @@
 #                  the MCLK pin (an input in EXT mode, then it has no effect)
 #   DMA_PERIODS    16 (driver default), 8, 4 or 2: fewest DMA periods per
 #                  ALSA buffer; fewer periods are longer, fewer interrupts
+#   BUFFER         ddr (default, 1 MB), sram or sram2x: the playback ring
+#                  buffer in on-chip SRAM (248 KB; sram2x adds the unused
+#                  NPU's 256 KB: 504 KB), off the DDR bus; from the next stream
 #   SCREAM_RESAMPLE  1 (default): ALSA resamples a rate the output does not
 #                  take; 0: Scream fails instead
 
 CONF=/etc/lownoise.conf
 CPUFREQ=/sys/devices/system/cpu/cpu0/cpufreq
 DMA_PARAM=/sys/module/snd_soc_rockchip_i2s_tdm/parameters/periods_min
+SRAM_BUFFER=/sys/devices/platform/ffae0000.i2s/sram_buffer
 SAVED=/tmp/lownoise            # values at boot, to go back to "default"
 
 # I2S0 output pins on GPIO2: A0 SCLK, A1 LRCK, A2 MCLK, A3 SDO3, A4 SDO0,
@@ -94,6 +98,17 @@ apply_dma() {
     return 0
 }
 
+# Kernels without SRAM support have no sram_buffer file: DDR as before.
+# The driver refuses 1 or 2 when the device tree has no SRAM for it.
+apply_buffer() {
+    [ -w "$SRAM_BUFFER" ] || return 0
+    case "$(conf_get BUFFER ddr)" in
+        sram)   echo 1 > "$SRAM_BUFFER" ;;
+        sram2x) echo 2 > "$SRAM_BUFFER" ;;
+        *)      echo 0 > "$SRAM_BUFFER" ;;
+    esac
+}
+
 # Scream opens the device once; restart it so it picks up the change.
 restart_scream() {
     pidof scream > /dev/null && /etc/rc.pure/S95scream restart > /dev/null 2>&1
@@ -108,6 +123,7 @@ valid() {   # valid KEY VALUE
                 tr ' ' '\n' < "$CPUFREQ/scaling_available_frequencies" | grep -qx "$2" ;;
         I2S_DRIVE|MCLK_DRIVE) case "$2" in default|[0-7]) return 0 ;; esac; return 1 ;;
         DMA_PERIODS)   case "$2" in 2|4|8|16) return 0 ;; esac; return 1 ;;
+        BUFFER)        case "$2" in ddr|sram|sram2x) return 0 ;; esac; return 1 ;;
         SCREAM_RESAMPLE) case "$2" in 0|1) return 0 ;; esac; return 1 ;;
         *) return 1 ;;
     esac
@@ -120,6 +136,7 @@ case "$1" in
         apply_cpu
         apply_drive
         apply_dma
+        apply_buffer
         # SCREAM_RESAMPLE is read when Scream starts
         ;;
     set)
@@ -129,6 +146,13 @@ case "$1" in
             CPU_MAX_FREQ)  apply_cpu ;;
             I2S_DRIVE|MCLK_DRIVE) apply_drive ;;
             DMA_PERIODS)   apply_dma; restart_scream ;;
+            BUFFER)
+                if ! apply_buffer; then
+                    conf_set BUFFER ddr
+                    echo "No SRAM for the buffer in this kernel or device tree"
+                    exit 1
+                fi
+                restart_scream ;;
             SCREAM_RESAMPLE) restart_scream ;;
         esac
         ;;

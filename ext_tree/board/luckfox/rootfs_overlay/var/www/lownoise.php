@@ -7,6 +7,8 @@ header('Content-Type: application/json');
 const LOWNOISE_CONF = '/etc/lownoise.conf';
 const CPUFREQ = '/sys/devices/system/cpu/cpu0/cpufreq';
 const DMA_PARAM = '/sys/module/snd_soc_rockchip_i2s_tdm/parameters/periods_min';
+const SRAM_SIZE = '/sys/devices/platform/ffae0000.i2s/sram_size';
+const SRAM2X_SIZE = '/sys/devices/platform/ffae0000.i2s/sram2x_size';
 const I2S_CONF = '/etc/i2s.conf';
 const OUTPUT_FILE = '/etc/output';
 const DEFAULTS = [
@@ -14,6 +16,7 @@ const DEFAULTS = [
     'I2S_DRIVE' => 'default',
     'MCLK_DRIVE' => 'default',
     'DMA_PERIODS' => '16',
+    'BUFFER' => 'ddr',
     'SCREAM_RESAMPLE' => '1',
 ];
 
@@ -51,6 +54,10 @@ function lownoiseStatus() {
             'current' => (int) sysfs(CPUFREQ . '/scaling_cur_freq'),
         ],
         'dma_supported' => file_exists(DMA_PARAM),
+        // bytes of SRAM for the playback buffer, 0 without SRAM support
+        'sram_size' => (int) sysfs(SRAM_SIZE),
+        // bytes for SRAM 2x (with the NPU memory), 0 where not available
+        'sram2x_size' => (int) sysfs(SRAM2X_SIZE),
         'i2s_mode' => i2sMode(),
         'output' => outputMode(),
         'scream_active' => trim((string) shell_exec('pidof scream')) !== '',

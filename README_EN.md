@@ -2,7 +2,7 @@
 
 **Network audio endpoint on Luckfox Pico Max / Ultra with external clock support**
 
-> This is a fork of [ppy2/PureFox_v2](https://github.com/ppy2/PureFox_v2) (`MAX_6.X` branch). It keeps only the NAA, Scream, APScream, APrender (UPnP), [MPD (UPnP)](#mpd-upnp), [Yandex Music](#yandex-music) and [Zvuk](#zvuk) players, makes the output bit-perfect and lets you choose the Linux kernel: 6.1 or 5.10. A [Tweaks](#tweaks-tab) tab of the web page sets the CPU frequency, I2S pin drive and DMA periods. See [Changes in this fork](#changes-in-this-fork).
+> This is a fork of [ppy2/PureFox_v2](https://github.com/ppy2/PureFox_v2) (`MAX_6.X` branch). It keeps only the NAA, Scream, APScream, APrender (UPnP), [MPD (UPnP)](#mpd-upnp), [Yandex Music](#yandex-music) and [Zvuk](#zvuk) players, makes the output bit-perfect and lets you choose the Linux kernel: 6.1 or 5.10. A [Tweaks](#tweaks-tab) tab of the web page sets the CPU frequency, I2S pin drive, DMA periods and where the playback buffer lives (DDR or on-chip SRAM, up to 504 KB). See [Changes in this fork](#changes-in-this-fork).
 
 
 ## About
@@ -57,9 +57,10 @@ The second tab of the web page. The kernel selector is there, with a line under 
 | Setting | Default | What it does |
 | ------- | ------- | ------------ |
 | **CPU frequency** | 1296 MHz on 5.10, 1104 MHz on 6.1 | Caps the CPU clock (408–1296 MHz): less current. Most playback takes little CPU, but DSD1024 over NAA takes most of it; check DSD512/1024 and 768 kHz for dropouts after lowering it. |
-| **I2S pin drive** | level 2 | Drive strength 0–7 of the SCLK, LRCK and data outputs. Lower: slower edges, less ringing and ground bounce; higher helps with long wires. |
-| **MCLK pin drive** | level 3 | The same for the MCLK output. No effect in EXT mode, where MCLK is an input. |
+| **I2S pin drive** | level 2 | Drive strength 0–7 of the SCLK, LRCK and data outputs. Lower: slower edges, less ringing and ground bounce, but below level 3 clock jitter rises; higher helps with long wires. |
+| **MCLK pin drive** | level 3 | The same for the MCLK output. Below level 3 jitter rises (about +20% at level 1, +50–80% at level 0); levels 3–7 measure the same. No effect in EXT mode, where MCLK is an input. |
 | **DMA periods per buffer** | 16 | The driver splits the ALSA buffer into at least 16 periods, one interrupt each. 8, 4 or 2 give fewer, longer periods. Applies when playback starts. With DSD1024 over NAA keep 16: with fewer periods the buffer gets as short as 3 ms, and playback stutters and then stops. |
+| **Playback buffer** | DDR | Where the I2S DMA reads the audio from. DDR: the 1 MB buffer in RAM, shared with Linux, the players and the network. SRAM: 248 KB of on-chip memory (the unused ISP's), off the DDR bus. The buffer is then at most 248 KB: about 22 ms at DSD1024, 44 ms at DSD512, 40 ms at 768 kHz. SRAM 2× adds the unused NPU's 256 KB memory: 504 KB, about 45 ms at DSD1024 and 84 ms at 768 kHz; the NPU bus clocks run while playing. Applies when playback starts. If high rates click or drop out, go back to DDR. Kernels 6.1 and 5.10. |
 | **Scream resampling** | On | Off: ALSA does not resample a rate the I2S output does not take; Scream fails instead. |
 
 From the shell: `/opt/lownoise.sh set KEY VALUE`, see the script for the keys.

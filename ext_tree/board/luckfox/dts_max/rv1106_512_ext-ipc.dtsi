@@ -59,6 +59,9 @@ i2s0_8ch: i2s@ffae0000 {
 
     	dmas = <&dmac 22>, <&dmac 21>;
     	dma-names = "tx", "rx";
+    	rockchip,sram = <&rkisp_sram>;	/* playback buffer in SRAM, sysfs sram_buffer */
+    	rockchip,sram-npu-bytes = <0x40000>;	/* pool start = NPU CBUF: SRAM 2x */
+    	rockchip,sram-npu-clocks = <&cru ACLK_RKNN>, <&cru HCLK_RKNN>;
 
     	resets = <&cru SRST_M_I2S0_8CH_TX>, <&cru SRST_M_I2S0_8CH_RX>;
     	reset-names = "tx-m", "rx-m";

@@ -1138,17 +1138,28 @@ mmc0 {
 		status = "disabled";
 	};
 
-	system_sram: sram@ff6c0000 {
+	/* The NPU's buffer memory (CBUF, 256 KiB at 0xff680000) and the
+	 * system SRAM (256 KiB at 0xff6c0000) lie back to back: one device,
+	 * so the I2S playback buffer pool can span both. */
+	system_sram: sram@ff680000 {
 		compatible = "mmio-sram";
-		reg = <0xff6c0000 0x40000>;
+		reg = <0xff680000 0x80000>;
 		#address-cells = <1>;
 		#size-cells = <1>;
-		ranges = <0 0xff6c0000 0x40000>;
+		ranges = <0 0xff680000 0x80000>;
+		/* The NPU and the ISP are not used: their memory is a pool for
+		 * the I2S playback buffer (rockchip,sram in the i2s node, sysfs
+		 * sram_buffer). The first 256 KiB are the NPU CBUF, only used in
+		 * SRAM 2x mode with the NPU clocks on (rockchip,sram-npu-*); the
+		 * ISP's 248 KiB follow. The label names the pool for
+		 * of_gen_pool_get(). */
 		rkisp_sram: rkisp-sram@0 {
-			reg = <0x0 0x3e000>;
+			reg = <0x0 0x7e000>;
+			pool;
+			label = "i2s-sram";
 		};
-		hpmcu_sram: hpmcu-sram@3e000 {
-			reg = <0x3e000 0x2000>;
+		hpmcu_sram: hpmcu-sram@7e000 {
+			reg = <0x7e000 0x2000>;
 		};
 	};
 

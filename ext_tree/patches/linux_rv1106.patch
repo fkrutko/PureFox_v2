@@ -1749,7 +1749,7 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/codecs/dummy-codec.c linux
 diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.c linux-rockchip-rk-6.1-rkr6.1_modify/sound/soc/rockchip/rockchip_i2s_tdm.c
 --- linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.c	2026-03-04 13:10:41.000000000 +0300
 +++ linux-rockchip-rk-6.1-rkr6.1_modify/sound/soc/rockchip/rockchip_i2s_tdm.c	2026-10-13 19:10:00.000000000 +0300
-@@ -1,31 +1,47 @@
+@@ -1,31 +1,49 @@
 -// SPDX-License-Identifier: GPL-2.0-only
 -// ALSA SoC Audio Layer - Rockchip I2S/TDM Controller driver
 -
@@ -1791,6 +1791,8 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +#include <linux/math64.h>
 +#include <linux/version.h>
 +#include <linux/vmalloc.h>
++#include <linux/genalloc.h>
++#include <linux/mm.h>
  #include <sound/pcm_params.h>
 +#include <sound/dmaengine_pcm.h>
 +#include <sound/soc.h>
@@ -1815,7 +1817,7 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
  
  #define DRV_NAME "rockchip-i2s-tdm"
  
-@@ -33,518 +49,625 @@
+@@ -33,518 +51,635 @@
  #define HAVE_SYNC_RESET
  #endif
  
@@ -2071,6 +2073,16 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    bool keep_clocks;
 +    bool clocks_held;               /* bus running with no stream on it */
 +    bool pause_kept;                /* paused with the bus left running */
++
++    /* Playback buffer in on-chip SRAM (sysfs sram_buffer) */
++    int sram_buffer;                /* next playback streams: SRAM_BUF_* */
++    struct gen_pool *sram_pool;     /* "rockchip,sram" pool, NULL until found */
++    u32 sram_npu_bytes;             /* pool start that is NPU memory */
++    struct clk *sram_npu_clks[2];   /* NPU clocks its memory needs */
++    bool sram_npu_on;               /* those clocks enabled by us */
++    void *sram_area;                /* SRAM buffer of the open stream */
++    dma_addr_t sram_addr;
++    size_t sram_bytes;              /* allocated, page aligned */
 +    
 +    /* Debounce for auto-mute */
 +    unsigned long last_auto_mute_time;
@@ -2878,7 +2890,7 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
  }
  
  /*
-@@ -554,3020 +677,3561 @@
+@@ -554,3020 +689,3934 @@
   */
  static void rockchip_i2s_tdm_tx_fifo_padding(struct rk_i2s_tdm_dev *i2s_tdm, bool en)
  {
@@ -6287,6 +6299,18 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    i2s_tdm->mclk_multiplier = multiplier;
 +    dev_info(dev, "MCLK multiplier set to %dx\n", multiplier);
 +
++    /* An open playback stream keeps the MCLK it was set up with: a new MCLK
++     * under the old BCLK divider would send a 44.1 kHz track out at 22.05 or
++     * 88.2 kHz. Its next hw_params takes the new multiplier. */
++    if (i2s_tdm->substreams[SNDRV_PCM_STREAM_PLAYBACK]) {
++        dev_info(dev, "Playback open: MCLK %dx from the next stream\n", multiplier);
++        return count;
++    }
++
++    /* A bus held by keep_clocks runs on the old divider: stop it. The DAC
++     * locks again on the next stream; its MCLK changes now anyway. */
++    rockchip_i2s_tdm_release_clocks(i2s_tdm);
++
 +    /* Apply multiplier change to existing MCLK frequency settings */
 +    /* Update internal frequency values for next stream start */
 +    unsigned int current_freq = i2s_tdm->mclk_tx_freq;
@@ -6482,6 +6506,79 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +}
 +
 +static DEVICE_ATTR(keep_clocks, 0644, keep_clocks_show, keep_clocks_store);
++
++/* sram_buffer modes, see the SRAM buffer code further down */
++#define SRAM_BUF_DDR    0
++#define SRAM_BUF_SRAM   1
++#define SRAM_BUF_SRAM2X 2
++
++static struct gen_pool *rockchip_i2s_tdm_sram_pool(struct rk_i2s_tdm_dev *i2s_tdm);
++static bool rockchip_i2s_tdm_sram_region(struct rk_i2s_tdm_dev *i2s_tdm, int mode,
++                                         unsigned long *offset, size_t *size);
++
++/* Playback buffer in SRAM from the next stream: 0 (DDR) or 1 (SRAM) */
++static ssize_t sram_buffer_show(struct device *dev,
++                                struct device_attribute *attr, char *buf)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = dev_get_drvdata(dev);
++
++    return sprintf(buf, "%d\n", i2s_tdm->sram_buffer);
++}
++
++static ssize_t sram_buffer_store(struct device *dev,
++                                 struct device_attribute *attr,
++                                 const char *buf, size_t count)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = dev_get_drvdata(dev);
++    int value;
++
++    unsigned long offset;
++    size_t size;
++
++    if (sscanf(buf, "%d", &value) != 1 || value < SRAM_BUF_DDR || value > SRAM_BUF_SRAM2X)
++        return -EINVAL;
++
++    if (value && !rockchip_i2s_tdm_sram_region(i2s_tdm, value, &offset, &size)) {
++        dev_err(dev, "No SRAM for mode %d in the device tree\n", value);
++        return -ENODEV;
++    }
++
++    i2s_tdm->sram_buffer = value;
++    dev_info(dev, "Playback buffer from the next stream: %s\n",
++             value == SRAM_BUF_SRAM2X ? "SRAM 2x" : value ? "SRAM" : "DDR");
++
++    return count;
++}
++
++static DEVICE_ATTR(sram_buffer, 0644, sram_buffer_show, sram_buffer_store);
++
++/* Largest buffer of a mode in bytes, 0 where the mode is not available */
++static ssize_t rockchip_i2s_tdm_sram_mode_size(struct device *dev, char *buf, int mode)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = dev_get_drvdata(dev);
++    unsigned long offset;
++    size_t size;
++
++    if (!rockchip_i2s_tdm_sram_region(i2s_tdm, mode, &offset, &size))
++        size = 0;
++    return sprintf(buf, "%zu\n", size);
++}
++
++static ssize_t sram_size_show(struct device *dev,
++                              struct device_attribute *attr, char *buf)
++{
++    return rockchip_i2s_tdm_sram_mode_size(dev, buf, SRAM_BUF_SRAM);
++}
++
++static DEVICE_ATTR(sram_size, 0444, sram_size_show, NULL);
++
++static ssize_t sram2x_size_show(struct device *dev,
++                                struct device_attribute *attr, char *buf)
++{
++    return rockchip_i2s_tdm_sram_mode_size(dev, buf, SRAM_BUF_SRAM2X);
++}
++
++static DEVICE_ATTR(sram2x_size, 0444, sram2x_size_show, NULL);
 +
 +/* Manual DSD mode control sysfs interface */
 +static ssize_t dsd_mode_manual_show(struct device *dev,
@@ -6850,6 +6947,272 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    return 0;
 +}
 +
++/*
++ * Playback buffer in on-chip SRAM (sysfs sram_buffer).
++ *
++ * The DMA ring buffer normally sits in DDR (the 1 MiB preallocation), which
++ * Linux, the players and the network use too; every DMA burst then takes the
++ * shared DDR bus. sram_buffer moves a playback stream's ring buffer on chip,
++ * into the device tree pool "rockchip,sram":
++ *
++ *   1 (SRAM)    the system SRAM the unused ISP leaves free, 248 KiB: about
++ *               22 ms at DSD1024, 44 ms at DSD512;
++ *   2 (SRAM 2x) the NPU's buffer memory (CBUF, 256 KiB, unused: the NPU is
++ *               off) right before it, too: 504 KiB in one piece, about 45 ms
++ *               at DSD1024. CBUF only answers while the NPU bus clocks run,
++ *               so they are on while such a stream is open.
++ *
++ * The pool starts with the NPU memory (rockchip,sram-npu-bytes long, clocks
++ * in rockchip,sram-npu-clocks); mode 1 allocates after it, mode 2 from the
++ * start.
++ *
++ * ALSA allocates its DDR buffer before hw_params; ours only replaces
++ * runtime->dma_area and dma_addr, so ALSA keeps freeing its own buffer. The
++ * change applies from the next stream. If SRAM has no room, the stream stays
++ * in DDR.
++ */
++
++static struct gen_pool *rockchip_i2s_tdm_sram_pool(struct rk_i2s_tdm_dev *i2s_tdm)
++{
++    /* the SRAM device may probe after us: look the pool up when needed */
++    if (!i2s_tdm->sram_pool)
++        i2s_tdm->sram_pool = of_gen_pool_get(i2s_tdm->dev->of_node,
++                                             "rockchip,sram", 0);
++    return i2s_tdm->sram_pool;
++}
++
++/* Where in the pool a mode's buffer goes: false if the mode is not there */
++static bool rockchip_i2s_tdm_sram_region(struct rk_i2s_tdm_dev *i2s_tdm, int mode,
++                                         unsigned long *offset, size_t *size)
++{
++    struct gen_pool *pool = rockchip_i2s_tdm_sram_pool(i2s_tdm);
++    size_t total;
++
++    if (!pool || mode == SRAM_BUF_DDR)
++        return false;
++
++    total = gen_pool_size(pool);
++    if (mode == SRAM_BUF_SRAM2X) {
++        if (!i2s_tdm->sram_npu_bytes || !i2s_tdm->sram_npu_clks[0])
++            return false;
++        *offset = 0;
++        *size = total;
++    } else {
++        if (i2s_tdm->sram_npu_bytes >= total)
++            return false;
++        *offset = i2s_tdm->sram_npu_bytes;
++        *size = total - i2s_tdm->sram_npu_bytes;
++    }
++    *size &= PAGE_MASK;
++    return *size >= 2 * PAGE_SIZE;
++}
++
++static void rockchip_i2s_tdm_sram_npu_off(struct rk_i2s_tdm_dev *i2s_tdm)
++{
++    int i;
++
++    if (!i2s_tdm->sram_npu_on)
++        return;
++    for (i = ARRAY_SIZE(i2s_tdm->sram_npu_clks) - 1; i >= 0; i--)
++        if (i2s_tdm->sram_npu_clks[i])
++            clk_disable_unprepare(i2s_tdm->sram_npu_clks[i]);
++    i2s_tdm->sram_npu_on = false;
++}
++
++static int rockchip_i2s_tdm_sram_npu_on(struct rk_i2s_tdm_dev *i2s_tdm)
++{
++    int i, ret;
++
++    if (i2s_tdm->sram_npu_on)
++        return 0;
++    for (i = 0; i < ARRAY_SIZE(i2s_tdm->sram_npu_clks); i++) {
++        if (!i2s_tdm->sram_npu_clks[i])
++            continue;
++        ret = clk_prepare_enable(i2s_tdm->sram_npu_clks[i]);
++        if (ret) {
++            while (--i >= 0)
++                if (i2s_tdm->sram_npu_clks[i])
++                    clk_disable_unprepare(i2s_tdm->sram_npu_clks[i]);
++            return ret;
++        }
++    }
++    i2s_tdm->sram_npu_on = true;
++    return 0;
++}
++
++/* Probe: the NPU part of the pool and its clocks, from the device tree */
++static void rockchip_i2s_tdm_sram_probe(struct rk_i2s_tdm_dev *i2s_tdm)
++{
++    struct device_node *np = i2s_tdm->dev->of_node;
++    struct of_phandle_args args;
++    struct clk *clk;
++    int i;
++
++    if (of_property_read_u32(np, "rockchip,sram-npu-bytes", &i2s_tdm->sram_npu_bytes))
++        return;
++
++    for (i = 0; i < ARRAY_SIZE(i2s_tdm->sram_npu_clks); i++) {
++        if (of_parse_phandle_with_args(np, "rockchip,sram-npu-clocks",
++                                       "#clock-cells", i, &args))
++            break;
++        clk = of_clk_get_from_provider(&args);
++        of_node_put(args.np);
++        if (IS_ERR(clk)) {
++            dev_warn(i2s_tdm->dev, "NPU clock %d: %ld, no SRAM 2x\n", i, PTR_ERR(clk));
++            break;
++        }
++        i2s_tdm->sram_npu_clks[i] = clk;
++    }
++
++    /* without its clocks the NPU memory is never touched */
++    if (!i2s_tdm->sram_npu_clks[0])
++        return;
++    dev_info(i2s_tdm->dev, "SRAM 2x: %u bytes of NPU memory in the pool\n",
++             i2s_tdm->sram_npu_bytes);
++}
++
++static void rockchip_i2s_tdm_sram_remove(struct rk_i2s_tdm_dev *i2s_tdm)
++{
++    int i;
++
++    rockchip_i2s_tdm_sram_npu_off(i2s_tdm);
++    for (i = 0; i < ARRAY_SIZE(i2s_tdm->sram_npu_clks); i++)
++        if (i2s_tdm->sram_npu_clks[i])
++            clk_put(i2s_tdm->sram_npu_clks[i]);
++}
++
++/* Give the SRAM buffer back and point the stream at ALSA's DDR buffer */
++static void rockchip_i2s_tdm_sram_free(struct rk_i2s_tdm_dev *i2s_tdm,
++                                       struct snd_pcm_substream *substream)
++{
++    struct snd_pcm_runtime *runtime = substream->runtime;
++
++    if (!i2s_tdm->sram_area)
++        return;
++
++    if (runtime && runtime->dma_area == i2s_tdm->sram_area) {
++        if (runtime->dma_buffer_p) {
++            runtime->dma_area = runtime->dma_buffer_p->area;
++            runtime->dma_addr = runtime->dma_buffer_p->addr;
++        } else {
++            runtime->dma_area = NULL;
++            runtime->dma_addr = 0;
++        }
++    }
++    gen_pool_free(i2s_tdm->sram_pool, (unsigned long)i2s_tdm->sram_area,
++                  i2s_tdm->sram_bytes);
++    i2s_tdm->sram_area = NULL;
++    i2s_tdm->sram_addr = 0;
++    i2s_tdm->sram_bytes = 0;
++    /* the DMA has stopped (sync_stop runs before hw_free): NPU memory off */
++    rockchip_i2s_tdm_sram_npu_off(i2s_tdm);
++}
++
++/* Open: cap the buffer at what SRAM holds, so hw_params picks a size that fits */
++static void rockchip_i2s_tdm_sram_constrain(struct rk_i2s_tdm_dev *i2s_tdm,
++                                            struct snd_pcm_substream *substream)
++{
++    unsigned long offset;
++    size_t size;
++
++    if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
++        !rockchip_i2s_tdm_sram_region(i2s_tdm, i2s_tdm->sram_buffer, &offset, &size))
++        return;
++
++    snd_pcm_hw_constraint_minmax(substream->runtime,
++                                 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 0, size);
++}
++
++static int rockchip_i2s_tdm_pcm_hw_params(struct snd_soc_component *component,
++                                          struct snd_pcm_substream *substream,
++                                          struct snd_pcm_hw_params *params)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = snd_soc_component_get_drvdata(component);
++    struct snd_pcm_runtime *runtime = substream->runtime;
++    size_t bytes = params_buffer_bytes(params);
++    int mode = i2s_tdm->sram_buffer;
++    struct genpool_data_fixed fixed;
++    unsigned long offset;
++    size_t size;
++    dma_addr_t addr;
++    void *area;
++
++    if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
++        return 0;
++
++    /* hw_params again without hw_free: drop the old SRAM buffer first */
++    rockchip_i2s_tdm_sram_free(i2s_tdm, substream);
++
++    if (mode == SRAM_BUF_DDR)
++        return 0;
++
++    if (!rockchip_i2s_tdm_sram_region(i2s_tdm, mode, &offset, &size)) {
++        dev_warn_once(i2s_tdm->dev, "No SRAM for mode %d, playback buffer stays in DDR\n", mode);
++        return 0;
++    }
++    if (PAGE_ALIGN(bytes) > size) {
++        dev_warn(i2s_tdm->dev, "%zu bytes do not fit in %zu of SRAM, buffer stays in DDR\n",
++                 bytes, size);
++        return 0;
++    }
++
++    if (mode == SRAM_BUF_SRAM2X && rockchip_i2s_tdm_sram_npu_on(i2s_tdm)) {
++        dev_warn(i2s_tdm->dev, "NPU clocks failed, buffer stays in DDR\n");
++        return 0;
++    }
++
++    fixed.offset = offset;
++    area = gen_pool_dma_alloc_algo(i2s_tdm->sram_pool, PAGE_ALIGN(bytes), &addr,
++                                   gen_pool_fixed_alloc, &fixed);
++    if (!area) {
++        rockchip_i2s_tdm_sram_npu_off(i2s_tdm);
++        dev_warn(i2s_tdm->dev, "No room for %zu bytes in SRAM, buffer stays in DDR\n", bytes);
++        return 0;
++    }
++
++    i2s_tdm->sram_area = area;
++    i2s_tdm->sram_addr = addr;
++    i2s_tdm->sram_bytes = PAGE_ALIGN(bytes);
++    runtime->dma_area = area;
++    runtime->dma_addr = addr;
++    dev_info(i2s_tdm->dev, "Playback buffer in %s: %zu bytes at %pad\n",
++             mode == SRAM_BUF_SRAM2X ? "SRAM 2x" : "SRAM", bytes, &addr);
++
++    return 0;
++}
++
++static int rockchip_i2s_tdm_pcm_hw_free(struct snd_soc_component *component,
++                                        struct snd_pcm_substream *substream)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = snd_soc_component_get_drvdata(component);
++
++    if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++        rockchip_i2s_tdm_sram_free(i2s_tdm, substream);
++    return 0;
++}
++
++/* mmap of an SRAM buffer: map it write-combined, as ALSA does for IRAM */
++static int rockchip_i2s_tdm_pcm_mmap(struct snd_soc_component *component,
++                                     struct snd_pcm_substream *substream,
++                                     struct vm_area_struct *vma)
++{
++    struct rk_i2s_tdm_dev *i2s_tdm = snd_soc_component_get_drvdata(component);
++    struct snd_pcm_runtime *runtime = substream->runtime;
++
++    if (i2s_tdm->sram_area && runtime->dma_area == i2s_tdm->sram_area) {
++        if (vma->vm_end - vma->vm_start > i2s_tdm->sram_bytes)
++            return -EINVAL;
++        vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
++        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++        return remap_pfn_range(vma, vma->vm_start,
++                               runtime->dma_addr >> PAGE_SHIFT,
++                               vma->vm_end - vma->vm_start,
++                               vma->vm_page_prot);
++    }
++
++    return snd_pcm_lib_default_mmap(substream, vma);
++}
++
 +/* All explicitly supported rates: standard PCM, ultra-high PCM (to 768kHz), and DSD native.
 + * Passed as snd_pcm_hw_constraint_list so players (Roon, etc.) can enumerate them via KNOT. */
 +static const unsigned int all_supported_rates[] = {
@@ -6951,6 +7314,9 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    .num_controls = ARRAY_SIZE(rockchip_i2s_tdm_snd_controls),
 +    .copy_user = rockchip_i2s_tdm_pcm_copy_user, /* DSD processing */
 +    .ack = rockchip_i2s_tdm_pcm_ack,
++    .hw_params = rockchip_i2s_tdm_pcm_hw_params,  /* SRAM buffer */
++    .hw_free = rockchip_i2s_tdm_pcm_hw_free,
++    .mmap = rockchip_i2s_tdm_pcm_mmap,
 +    .ioctl = rockchip_i2s_tdm_pcm_ioctl,
  };
  
@@ -7125,6 +7491,8 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +        substream->runtime->hw.periods_min = periods_min;
  
 -	return 0;
++    rockchip_i2s_tdm_sram_constrain(i2s_tdm, substream);
++
 +    return 0;
  }
  
@@ -7157,6 +7525,7 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +        i2s_tdm->dsd_stage = NULL;
 +        i2s_tdm->dsd_stage_bytes = 0;
 +        i2s_tdm->mute_appl_ptr_valid = false;
++        rockchip_i2s_tdm_sram_free(i2s_tdm, substream);
 +    }
 +    i2s_tdm->substreams[substream->stream] = NULL;
  }
@@ -8587,6 +8956,18 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    ret = device_create_file(&pdev->dev, &dev_attr_keep_clocks);
 +    if (ret)
 +        dev_err(&pdev->dev, "Failed to create keep_clocks sysfs attribute: %d\n", ret);
++
++    ret = device_create_file(&pdev->dev, &dev_attr_sram_buffer);
++    if (ret)
++        dev_err(&pdev->dev, "Failed to create sram_buffer sysfs attribute: %d\n", ret);
++
++    ret = device_create_file(&pdev->dev, &dev_attr_sram_size);
++    if (ret)
++        dev_err(&pdev->dev, "Failed to create sram_size sysfs attribute: %d\n", ret);
++    ret = device_create_file(&pdev->dev, &dev_attr_sram2x_size);
++    if (ret)
++        dev_err(&pdev->dev, "Failed to create sram2x_size sysfs attribute: %d\n", ret);
++    rockchip_i2s_tdm_sram_probe(i2s_tdm);
 +    
 +    /* Create sysfs attribute for manual DSD mode control */
 +    ret = device_create_file(&pdev->dev, &dev_attr_dsd_mode_manual);
@@ -8650,6 +9031,10 @@ diff -urN linux-rockchip-rk-6.1-rkr6.1_orig/sound/soc/rockchip/rockchip_i2s_tdm.
 +    device_remove_file(&pdev->dev, &dev_attr_dsd_physical_swap);
 +    device_remove_file(&pdev->dev, &dev_attr_freq_domain_invert);
 +    device_remove_file(&pdev->dev, &dev_attr_keep_clocks);
++    device_remove_file(&pdev->dev, &dev_attr_sram_buffer);
++    device_remove_file(&pdev->dev, &dev_attr_sram_size);
++    device_remove_file(&pdev->dev, &dev_attr_sram2x_size);
++    rockchip_i2s_tdm_sram_remove(i2s_tdm);
 +    rockchip_i2s_tdm_release_clocks(i2s_tdm);
 +
 +    pm_runtime_disable(&pdev->dev);

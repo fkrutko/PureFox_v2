@@ -96,7 +96,7 @@
             <div class="ln-row">
                 <div class="ln-text">
                     <div class="ln-title" data-lang="ln_drive">I2S pin drive</div>
-                    <div class="ln-hint" data-lang="ln_drive_hint">Edge speed of SCLK, LRCK and the data outputs. Lower: less ringing and ground bounce; higher for long wires. Default: level 2.</div>
+                    <div class="ln-hint" data-lang="ln_drive_hint">Edge speed of SCLK, LRCK and the data outputs. Lower: less ringing and ground bounce, but below level 3 clock jitter rises; higher for long wires. Default: level 2.</div>
                 </div>
                 <select class="ln-select ln-drive" id="ln-drive" data-key="I2S_DRIVE"></select>
             </div>
@@ -104,7 +104,7 @@
             <div class="ln-row">
                 <div class="ln-text">
                     <div class="ln-title" data-lang="ln_mclk_drive">MCLK pin drive</div>
-                    <div class="ln-hint" data-lang="ln_mclk_drive_hint">Edge speed of the MCLK output. No effect in EXT mode, where MCLK is an input. Default: level 3.</div>
+                    <div class="ln-hint" data-lang="ln_mclk_drive_hint">Edge speed of the MCLK output. Below level 3 jitter rises (about +20% at level 1, +50–80% at level 0); levels 3–7 measure the same. No effect in EXT mode, where MCLK is an input. Default: level 3.</div>
                 </div>
                 <select class="ln-select ln-drive" id="ln-mclk-drive" data-key="MCLK_DRIVE"></select>
             </div>
@@ -120,6 +120,19 @@
                     <button type="button" class="seg-option ln-option" data-key="DMA_PERIODS" data-value="8">8</button>
                     <button type="button" class="seg-option ln-option" data-key="DMA_PERIODS" data-value="4">4</button>
                     <button type="button" class="seg-option ln-option" data-key="DMA_PERIODS" data-value="2">2</button>
+                </div>
+            </div>
+
+            <div class="ln-row">
+                <div class="ln-text">
+                    <div class="ln-title" data-lang="ln_buffer">Playback buffer</div>
+                    <div class="ln-hint"><span data-lang="ln_buffer_hint">Where the I2S DMA reads the audio from. SRAM: on-chip memory, off the DDR bus that Linux, the players and the network share; 248 KB, about 22 ms at DSD1024 and 40 ms at 768 kHz. SRAM 2×: adds the unused NPU's 256 KB memory, 504 KB: about 45 ms at DSD1024 and 84 ms at 768 kHz; the NPU bus clocks run while playing. Applies when playback starts. Default: DDR (1 MB).</span> <span id="ln-buffer-unsupported" data-lang="ln_buffer_unsupported" hidden>Not in this kernel.</span></div>
+                    <div class="ln-hint ln-hint-warning" id="ln-buffer-warning" data-lang="ln_buffer_warning" hidden>If DSD512, DSD1024 or 768 kHz click or drop out, go back to DDR.</div>
+                </div>
+                <div class="seg" id="ln-buffer">
+                    <button type="button" class="seg-option ln-option" data-key="BUFFER" data-value="ddr">DDR</button>
+                    <button type="button" class="seg-option ln-option" data-key="BUFFER" data-value="sram">SRAM</button>
+                    <button type="button" class="seg-option ln-option" data-key="BUFFER" data-value="sram2x">SRAM 2×</button>
                 </div>
             </div>
 
